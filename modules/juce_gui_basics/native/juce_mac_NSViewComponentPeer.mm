@@ -851,6 +851,43 @@ public:
                 [window invalidateShadow];
         };
 
+       #if USE_COREGRAPHICS_RENDERING
+        // HISE/APEX: modern macOS coalesces every dirty rectangle of a layer-backed view into ONE
+        // bounding box before calling drawRect (getRectsBeingDrawn returns a single rect), so two
+        // small repaints at opposite corners - a meter and a scope - repainted the entire window
+        // through every component's paint routine on each tick. We know which rectangles we asked
+        // for (pendingPaintRects), so paint only those. If AppKit's rectangle is larger than their
+        // union it is an invalidation we did not request (resize, backing change, first display):
+        // fall through and paint everything as before.
+        if (usingCoreGraphics && ! pendingPaintRects.isEmpty())
+        {
+            auto ourRects = pendingPaintRects;
+            pendingPaintRects.clear();
+
+            const Rectangle<float> appKitRect ((float) r.origin.x, (float) r.origin.y,
+                                               (float) r.size.width, (float) r.size.height);
+
+            if (ourRects.getBounds().expanded (2.0f).contains (appKitRect))
+            {
+                for (auto& rect : ourRects)
+                {
+                    auto clipped = rect.getIntersection (appKitRect);
+
+                    if (clipped.isEmpty())
+                        continue;
+
+                    CGContextSaveGState (cg);
+                    CGContextClipToRect (cg, CGRectMake (clipped.getX(), clipped.getY(), clipped.getWidth(), clipped.getHeight()));
+                    drawRectWithContext (cg, NSMakeRect (clipped.getX(), clipped.getY(), clipped.getWidth(), clipped.getHeight()), displayScale);
+                    CGContextRestoreGState (cg);
+                }
+
+                invalidateTransparentWindowShadow();
+                return;
+            }
+        }
+       #endif
+
        #if USE_COREGRAPHICS_RENDERING && JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS
         // This option invokes a separate paint call for each rectangle of the clip region.
         // It's a long story, but this is a basically a workaround for a CGContext not having
@@ -979,6 +1016,16 @@ public:
     {
         for (auto& i : deferredRepaints)
             [view setNeedsDisplayInRect: makeNSRect (i)];
+
+        // HISE/APEX: keep a copy until drawRect, see the note there
+        pendingPaintRects.add (deferredRepaints);
+
+        if (pendingPaintRects.getNumRectangles() > 64)
+        {
+            auto b = pendingPaintRects.getBounds();
+            pendingPaintRects.clear();
+            pendingPaintRects.add (b);
+        }
 
         lastRepaintTime = Time::getMillisecondCounter();
         deferredRepaints.clear();
@@ -1502,6 +1549,7 @@ public:
     NSNotificationCenter* notificationCenter = nil;
 
     RectangleList<float> deferredRepaints;
+    RectangleList<float> pendingPaintRects;   // HISE/APEX: rectangles passed to AppKit but not yet painted
     uint32 lastRepaintTime;
 
     static ComponentPeer* currentlyFocusedPeer;
