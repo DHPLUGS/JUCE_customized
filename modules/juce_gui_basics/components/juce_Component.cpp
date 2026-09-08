@@ -1910,18 +1910,29 @@ void Component::alphaChanged()
 }
 
 //==============================================================================
+void (*Component::repaintRequestHook) (const Component&, Rectangle<int>) = nullptr;
+
 void Component::repaint()
 {
+    if (repaintRequestHook != nullptr)
+        repaintRequestHook (*this, getLocalBounds());
+
     internalRepaintUnchecked (getLocalBounds(), true);
 }
 
 void Component::repaint (int x, int y, int w, int h)
 {
+    if (repaintRequestHook != nullptr)
+        repaintRequestHook (*this, { x, y, w, h });
+
     internalRepaint ({ x, y, w, h });
 }
 
 void Component::repaint (Rectangle<int> area)
 {
+    if (repaintRequestHook != nullptr)
+        repaintRequestHook (*this, area);
+
     internalRepaint (area);
 }
 

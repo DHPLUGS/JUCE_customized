@@ -1029,6 +1029,11 @@ public:
     */
     void repaint();
 
+    /** APEX: optional hook invoked on every public repaint() request with the requesting component
+        and the dirty area (before parent propagation). HISE's RepaintLog installs it to name the
+        components that keep asking for frames. Null by default, no cost when unset. */
+    static void (*repaintRequestHook) (const Component&, Rectangle<int>);
+
     /** Marks a subsection of this component as needing to be redrawn.
 
         Calling this will not do any repainting immediately, but will mark the given region
