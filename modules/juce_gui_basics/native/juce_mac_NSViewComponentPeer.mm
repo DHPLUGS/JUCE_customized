@@ -1456,8 +1456,18 @@ public:
 
     void grabFocus() override
     {
-        if (window != nil && [window canBecomeKeyWindow])
+        // HISE customisation: guard against infinite recursion.
+        // makeKeyWindow -> becomeKeyWindow -> grabFocus -> makeKeyWindow forms a cycle
+        // that normally terminates because AppKit skips re-sending becomeKeyWindow once
+        // the window is already key. Inside an out-of-process AU view service (Logic's
+        // AUHostingServiceXPC) the window can never truly become key - the real key window
+        // belongs to the host process - so the cycle never breaks and overflows the stack.
+        // Suppressing the re-entrant call leaves focus behaviour unchanged: the outer call
+        // still performs makeFirstResponder and viewFocusGain.
+        if (window != nil && [window canBecomeKeyWindow] && ! isGrabbingFocus)
         {
+            const ScopedValueSetter<bool> reentrancyGuard (isGrabbingFocus, true);
+
             [window makeKeyWindow];
             [window makeFirstResponder: view];
 
@@ -1498,6 +1508,7 @@ public:
     bool isStretchingTop = false, isStretchingLeft = false, isStretchingBottom = false, isStretchingRight = false;
     bool windowRepresentsFile = false;
     bool isAlwaysOnTop = false, wasAlwaysOnTop = false;
+    bool isGrabbingFocus = false;
     String stringBeingComposed;
     NSNotificationCenter* notificationCenter = nil;
 
