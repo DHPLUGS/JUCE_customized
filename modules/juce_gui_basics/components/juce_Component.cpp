@@ -2479,6 +2479,24 @@ void Component::internalMouseExit (MouseInputSource source, Point<float> relativ
     MouseListenerList::template sendMouseEvent<const MouseEvent&> (*this, checker, &MouseListener::mouseExit, me);
 }
 
+#if JUCE_POPUPMENU_SWALLOW_DISMISS_CLICK
+// APEX fork: time of the last mouse-down that a modal component swallowed (the click that closed a
+// popup menu). The click count in MouseInputSource still includes it, so a click on a knob straight
+// after closing a menu on that knob arrived as a double-click (knob reset to default).
+static Time lastSwallowedMouseDownTime;
+
+static bool followsSwallowedMouseDown (Time mouseDownTime)
+{
+    if (lastSwallowedMouseDownTime == Time())
+        return false;
+
+    const auto gap = (mouseDownTime - lastSwallowedMouseDownTime).inMilliseconds();
+
+    // getNumberOfMultipleClicks() allows up to 2x the timeout for a triple click
+    return gap >= 0 && gap <= 2 * MouseEvent::getDoubleClickTimeout();
+}
+#endif
+
 void Component::internalMouseDown (MouseInputSource source, Point<float> relativePos, Time time,
                                    float pressure, float orientation, float rotation, float tiltX, float tiltY)
 {
@@ -2497,6 +2515,10 @@ void Component::internalMouseDown (MouseInputSource source, Point<float> relativ
         // to be delivered..
         if (isCurrentlyBlockedByAnotherModalComponent())
         {
+           #if JUCE_POPUPMENU_SWALLOW_DISMISS_CLICK
+            lastSwallowedMouseDownTime = time;
+           #endif
+
             // allow blocked mouse-events to go to global listeners..
             const MouseEvent me (source, relativePos, source.getCurrentModifiers(), pressure,
                                  orientation, rotation, tiltX, tiltY, this, this, time, relativePos,
@@ -2547,8 +2569,15 @@ void Component::internalMouseDown (MouseInputSource source, Point<float> relativ
 void Component::internalMouseUp (MouseInputSource source, Point<float> relativePos, Time time,
                                  const ModifierKeys oldModifiers, float pressure, float orientation, float rotation, float tiltX, float tiltY)
 {
+   #if JUCE_POPUPMENU_SWALLOW_DISMISS_CLICK
+    // APEX fork: the whole click was swallowed, even if the modal has closed since its mouse-down
+    // (a popup menu now closes asynchronously, usually before the mouse-up arrives)
+    if (flags.mouseDownWasBlocked)
+        return;
+   #else
     if (flags.mouseDownWasBlocked && isCurrentlyBlockedByAnotherModalComponent())
         return;
+   #endif
 
     BailOutChecker checker (this);
 
@@ -2575,7 +2604,11 @@ void Component::internalMouseUp (MouseInputSource source, Point<float> relativeP
         return;
 
     // check for double-click
-    if (me.getNumberOfClicks() >= 2)
+    if (me.getNumberOfClicks() >= 2
+       #if JUCE_POPUPMENU_SWALLOW_DISMISS_CLICK
+        && ! followsSwallowedMouseDown (me.mouseDownTime)
+       #endif
+        )
     {
         mouseDoubleClick (me);
 
@@ -2590,6 +2623,12 @@ void Component::internalMouseUp (MouseInputSource source, Point<float> relativeP
 void Component::internalMouseDrag (MouseInputSource source, Point<float> relativePos, Time time,
                                    float pressure, float orientation, float rotation, float tiltX, float tiltY)
 {
+   #if JUCE_POPUPMENU_SWALLOW_DISMISS_CLICK
+    // APEX fork: no drags for a swallowed mouse-down (see internalMouseUp)
+    if (flags.mouseDownWasBlocked)
+        return;
+   #endif
+
     if (! isCurrentlyBlockedByAnotherModalComponent())
     {
         BailOutChecker checker (this);

@@ -637,6 +637,14 @@ struct MenuWindow  : public Component
 
         if (! isOverAnyMenu())
         {
+           #if JUCE_POPUPMENU_SWALLOW_DISMISS_CLICK
+            // APEX fork: a click off the menu only closes it, as native menus do. Dismissing
+            // asynchronously keeps the menu modal until Component::internalMouseDown has returned,
+            // so the click is not passed on to whatever is under the mouse (stock JUCE does this
+            // only for the component that opened the menu, see below). Component.cpp also drops the
+            // rest of that click (drag / up) and stops the next click counting as a double-click.
+            postCommandMessage (PopupMenuSettings::dismissCommandId);
+           #else
             if (componentAttachedTo != nullptr)
             {
                 // we want to dismiss the menu, but if we do it synchronously, then
@@ -655,6 +663,7 @@ struct MenuWindow  : public Component
             }
 
             dismissMenu (nullptr);
+           #endif
         }
     }
 

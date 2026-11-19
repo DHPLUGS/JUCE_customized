@@ -120,6 +120,15 @@
  #define JUCE_WIN_PER_MONITOR_DPI_AWARE 1
 #endif
 
+// APEX fork: a click off an open popup menu only closes it, as native menus do (1). 0 = stock JUCE,
+// where that click also reaches the component under the mouse. Used by juce_PopupMenu.cpp
+// (MenuWindow::inputAttemptWhenModal) and juce_Component.cpp (drag / up / double-click guards).
+// To switch off, define as 0 in the HISE projucer AND in the project's ExtraDefinitions.
+// Scope: APEX Documentation/POPUP_DISMISS_CLICK_SCOPE.md
+#ifndef JUCE_POPUPMENU_SWALLOW_DISMISS_CLICK
+ #define JUCE_POPUPMENU_SWALLOW_DISMISS_CLICK 1
+#endif
+
 //==============================================================================
 namespace juce
 {
