@@ -94,6 +94,291 @@ static Array<void*> activePlugins, activeUIs;
 
 static const AudioUnitPropertyID juceFilterObjectPropertyID = 0x1a45ffe9;
 
+//==============================================================================
+/*  APEX load timing (2026-12-03): logs every AU call the host makes, to find out what Logic's
+    short-lived InfoHelper copy of the plugin asks for. Debug only: ENABLE_STARTUP_LOG (set in the
+    APEX project_info.xml, Mac). Writes to the same file as hise::StartupLogger
+    (~/Library/Logs/APEX_StartLog.txt), one line per call, the first 3 of each kind per instance,
+    plus a per-instance summary of all calls at destruction. Time = seconds since process start.
+*/
+#if ENABLE_STARTUP_LOG
+ #include <sys/sysctl.h>
+ #include <pthread.h>
+ #include <libproc.h>
+ #include <dlfcn.h>
+ #include <mach-o/dyld.h>
+ #include <crt_externs.h>
+
+struct JuceAUCallLog
+{
+    static double processAge()
+    {
+        struct kinfo_proc info;
+        size_t size = sizeof (info);
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int) getpid() };
+
+        if (sysctl (mib, 4, &info, &size, nullptr, 0) != 0)
+            return -1.0;
+
+        const auto& st = info.kp_proc.p_starttime;
+        const double started = (double) st.tv_sec + (double) st.tv_usec * 1.0e-6;
+        return Time::currentTimeMillis() * 0.001 - started;
+    }
+
+    static void write (const String& message)
+    {
+        static CriticalSection lock;
+        const ScopedLock sl (lock);
+
+        static File f = File::getSpecialLocation (File::userHomeDirectory).getChildFile ("Library/Logs/APEX_StartLog.txt");
+
+        String line;
+        line << "[" << (int) getpid() << "] age=" << String (processAge(), 3) << " s "
+             << (pthread_main_np() != 0 ? "main" : "bg  ") << " : AU " << message;
+
+        f.appendText (line + "\n");
+    }
+
+    static String propName (AudioUnitPropertyID id)
+    {
+        switch (id)
+        {
+            case kAudioUnitProperty_ClassInfo:                return "ClassInfo";
+            case kAudioUnitProperty_MakeConnection:           return "MakeConnection";
+            case kAudioUnitProperty_SampleRate:               return "SampleRate";
+            case kAudioUnitProperty_ParameterList:            return "ParameterList";
+            case kAudioUnitProperty_ParameterInfo:            return "ParameterInfo";
+            case kAudioUnitProperty_StreamFormat:             return "StreamFormat";
+            case kAudioUnitProperty_ElementCount:             return "ElementCount";
+            case kAudioUnitProperty_Latency:                  return "Latency";
+            case kAudioUnitProperty_SupportedNumChannels:     return "SupportedNumChannels";
+            case kAudioUnitProperty_MaximumFramesPerSlice:    return "MaximumFramesPerSlice";
+            case kAudioUnitProperty_ParameterValueStrings:    return "ParameterValueStrings";
+            case kAudioUnitProperty_AudioChannelLayout:       return "AudioChannelLayout";
+            case kAudioUnitProperty_TailTime:                 return "TailTime";
+            case kAudioUnitProperty_BypassEffect:             return "BypassEffect";
+            case kAudioUnitProperty_LastRenderError:          return "LastRenderError";
+            case kAudioUnitProperty_SetRenderCallback:        return "SetRenderCallback";
+            case kAudioUnitProperty_FactoryPresets:           return "FactoryPresets";
+            case kAudioUnitProperty_RenderQuality:            return "RenderQuality";
+            case kAudioUnitProperty_HostCallbacks:            return "HostCallbacks";
+            case kAudioUnitProperty_InPlaceProcessing:        return "InPlaceProcessing";
+            case kAudioUnitProperty_ElementName:              return "ElementName";
+            case kAudioUnitProperty_SupportedChannelLayoutTags: return "SupportedChannelLayoutTags";
+            case kAudioUnitProperty_PresentPreset:            return "PresentPreset";
+            case kAudioUnitProperty_DependentParameters:      return "DependentParameters";
+            case kAudioUnitProperty_ShouldAllocateBuffer:     return "ShouldAllocateBuffer";
+            case kAudioUnitProperty_FrequencyResponse:        return "FrequencyResponse";
+            case kAudioUnitProperty_ParameterHistoryInfo:     return "ParameterHistoryInfo";
+            case kAudioUnitProperty_NickName:                 return "NickName";
+            case kAudioUnitProperty_OfflineRender:            return "OfflineRender";
+            case kAudioUnitProperty_ParameterIDName:          return "ParameterIDName";
+            case kAudioUnitProperty_ParameterStringFromValue: return "ParameterStringFromValue";
+            case kAudioUnitProperty_ParameterClumpName:       return "ParameterClumpName";
+            case kAudioUnitProperty_ParameterValueFromString: return "ParameterValueFromString";
+            case kAudioUnitProperty_ContextName:              return "ContextName";
+            case kAudioUnitProperty_PresentationLatency:      return "PresentationLatency";
+            case kAudioUnitProperty_ClassInfoFromDocument:    return "ClassInfoFromDocument";
+            case kAudioUnitProperty_RequestViewController:    return "RequestViewController";
+            case kAudioUnitProperty_ParametersForOverview:    return "ParametersForOverview";
+            case kAudioUnitProperty_SupportsMPE:              return "SupportsMPE";
+            case kAudioUnitProperty_CocoaUI:                  return "CocoaUI";
+            case kAudioUnitProperty_AUHostIdentifier:         return "AUHostIdentifier";
+            case kAudioUnitProperty_MIDIOutputCallbackInfo:   return "MIDIOutputCallbackInfo";
+            case kAudioUnitProperty_MIDIOutputCallback:       return "MIDIOutputCallback";
+            case kAudioUnitProperty_GetUIComponentList:       return "GetUIComponentList";
+            case kMusicDeviceProperty_InstrumentCount:        return "InstrumentCount";
+            case kMusicDeviceProperty_DualSchedulingMode:     return "DualSchedulingMode";
+            case 63 /* MIDIOutputEventListCallback, macOS 12+ */: return "MIDIOutputEventListCallback";
+            case 64 /* AudioUnitMIDIProtocol */: return "AudioUnitMIDIProtocol";
+            case 65 /* HostMIDIProtocol */: return "HostMIDIProtocol";
+            case juceFilterObjectPropertyID:                  return "juceFilterObject";
+            default:                                          return "prop " + String ((int) id);
+        }
+    }
+
+    static String procName (pid_t pid)
+    {
+        char name[2 * MAXCOMLEN + 1] = {};
+        proc_name (pid, name, sizeof (name));
+        char path[PROC_PIDPATHINFO_MAXSIZE] = {};
+        proc_pidpath (pid, path, sizeof (path));
+        return String (pid) + " " + String (name) + " (" + String (path) + ")";
+    }
+
+    /** Phase A (2026-12-03): signals that could tell Logic's InfoHelper throwaway process from the
+        real host process at constructor time. Full dump once per process, short line per instance. */
+    static void logProcessIdentity (int numInstancesAlready)
+    {
+        String shortLine;
+        shortLine << "IDENTITY instance #" << (numInstancesAlready + 1) << " in this process, "
+                  << (int) _dyld_image_count() << " images loaded";
+
+        static bool fullDumpDone = false;
+
+        if (fullDumpDone)
+        {
+            write (shortLine);
+            return;
+        }
+
+        fullDumpDone = true;
+        write (shortLine);
+
+        write ("IDENTITY self " + procName (getpid()) + ", parent " + procName (getppid()));
+
+        typedef pid_t (*ResponsibleFn) (pid_t);
+
+        if (auto fn = (ResponsibleFn) dlsym (RTLD_DEFAULT, "responsibility_get_pid_responsible_for_pid"))
+        {
+            const pid_t r = fn (getpid());
+            write ("IDENTITY responsible process " + (r > 0 ? procName (r) : String ("none (" + String ((int) r) + ")")));
+        }
+        else
+        {
+            write ("IDENTITY responsibility_get_pid_responsible_for_pid not found");
+        }
+
+        NSString* bundleId = [[NSBundle mainBundle] bundleIdentifier];
+        write ("IDENTITY main bundle " + String (bundleId != nil ? [bundleId UTF8String] : "nil"));
+
+        String args;
+        for (NSString* a in [[NSProcessInfo processInfo] arguments])
+            args << "[" << [a UTF8String] << "] ";
+        write ("IDENTITY arguments " + args);
+
+        // Environment: names of all variables, values only for XPC_* / AU / audio related ones.
+        String names, values;
+
+        for (char** e = *_NSGetEnviron(); e != nullptr && *e != nullptr; ++e)
+        {
+            const String kv (*e);
+            const String k = kv.upToFirstOccurrenceOf ("=", false, false);
+            names << k << " ";
+
+            if (k.startsWith ("XPC_") || k.containsIgnoreCase ("AU") || k.containsIgnoreCase ("AUDIO")
+                || k.startsWith ("__CF") || k.startsWith ("OS_ACTIVITY"))
+                values << kv << "  ";
+        }
+
+        write ("IDENTITY env names: " + names);
+        write ("IDENTITY env values: " + values);
+    }
+
+    static String scopeName (AudioUnitScope s)
+    {
+        switch (s)
+        {
+            case kAudioUnitScope_Global: return "global";
+            case kAudioUnitScope_Input:  return "in";
+            case kAudioUnitScope_Output: return "out";
+            default:                     return "scope " + String ((int) s);
+        }
+    }
+
+    JuceAUCallLog() : created (Time::getMillisecondCounterHiRes()) {}
+
+    /** Logs the first 3 calls of each key, counts the rest. */
+    void call (const String& key, const String& detail = {}) const
+    {
+        int n;
+        {
+            const ScopedLock sl (countLock);
+            n = ++counts.getReference (key);
+        }
+
+        if (n <= 3)
+            write (key + (detail.isNotEmpty() ? " " + detail : String()) + (n == 3 ? "  (further calls counted only)" : String()));
+    }
+
+    void property (const char* what, AudioUnitPropertyID id, AudioUnitScope scope, AudioUnitElement element) const
+    {
+        call (String (what) + " " + propName (id), scopeName (scope) + " el " + String ((int) element));
+    }
+
+    void summary() const
+    {
+        String s;
+        s << "SUMMARY instance lived " << String ((Time::getMillisecondCounterHiRes() - created) * 0.001, 3) << " s, calls:";
+
+        const ScopedLock sl (countLock);
+
+        for (const auto& k : counts.getKeys())
+            s << " " << k << " x" << counts[k];
+
+        write (s);
+    }
+
+    struct Counts
+    {
+        int& getReference (const String& k)
+        {
+            const int i = keys.indexOf (k);
+
+            if (i >= 0)
+                return values.getReference (i);
+
+            keys.add (k);
+            values.add (0);
+            return values.getReference (values.size() - 1);
+        }
+
+        int operator[] (const String& k) const   { return values[keys.indexOf (k)]; }
+        const StringArray& getKeys() const       { return keys; }
+
+        StringArray keys;
+        Array<int> values;
+    };
+
+    const double created;
+    mutable CriticalSection countLock;
+    mutable Counts counts;
+};
+
+ #define JUCE_AU_LOG(x)                 JuceAUCallLog::write (x);
+ #define JUCE_AU_LOG_CALL(...)          auCallLog.call (__VA_ARGS__);
+ #define JUCE_AU_LOG_PROP(what, id, scope, element)  auCallLog.property (what, id, scope, element);
+#else
+ #define JUCE_AU_LOG(x)
+ #define JUCE_AU_LOG_CALL(...)
+ #define JUCE_AU_LOG_PROP(what, id, scope, element)
+#endif
+
+//==============================================================================
+/*  APEX load time (2026-12-03): light info-query instance for Logic's throwaway AU process.
+
+    For every AU instance it loads, Logic (and probably other Apple hosts) first builds a throwaway
+    copy in a short-lived AUHostingService process, asks it a few static questions (channel counts,
+    channel layout tags, Cocoa UI info, MIDI protocol, render context observer, migration) and then
+    kills it, while the real instance waits. Building a full HISE plug-in for that costs ~1.2 s per
+    instance. With HISE_AU_LIGHT_INFO_INSTANCE=1 the wrapper builds a light processor instead
+    (createInfoQueryPluginFilter(), same buses and layout rules, no synth) when:
+      - the main bundle is the hosting service itself (com.apple.audio.AUHostingService...); in the
+        real Logic host process it is com.apple.logic10, in other DAWs the DAW's own bundle, and
+      - it is the first plug-in instance in the process.
+    Safety net: AUPlugInDispatch calls HostCallWillDispatch() before every property / parameter /
+    Initialize / Reset call. Anything but the allowlisted info calls swaps the light processor for the
+    real one before the call runs, so a wrong guess only costs the normal build time.
+    Off by default; set per project (APEX project_info.xml ExtraDefinitionsOSX).
+*/
+#ifndef HISE_AU_LIGHT_INFO_INSTANCE
+ #define HISE_AU_LIGHT_INFO_INSTANCE 0
+#endif
+
+#if HISE_AU_LIGHT_INFO_INSTANCE
+// Defined by the plug-in (HISE: hi_frontend/frontend/FrontEndProcessor.cpp). May return nullptr.
+juce::AudioProcessor* JUCE_CALLTYPE createInfoQueryPluginFilter();
+
+static bool isInfoQueryHostProcess()
+{
+    if (activePlugins.size() != 0)
+        return false;
+
+    NSString* bundleId = [[NSBundle mainBundle] bundleIdentifier];
+    return bundleId != nil && [bundleId hasPrefix: @"com.apple.audio.AUHostingService"];
+}
+#endif
+
 template <> struct ContainerDeletePolicy<const __CFString>   { static void destroy (const __CFString* o) { if (o != nullptr) CFRelease (o); } };
 
 // make sure the audio processor is initialized before the AUBase class
@@ -110,13 +395,38 @@ struct AudioProcessorHolder
             initialiseJuce_GUI();
         }
 
-        juceFilter.reset (createPluginFilterOfType (AudioProcessor::wrapperType_AudioUnit));
+       #if ENABLE_STARTUP_LOG
+        JuceAUCallLog::logProcessIdentity (activePlugins.size());
+       #endif
+
+       #if HISE_AU_LIGHT_INFO_INSTANCE
+        if (isInfoQueryHostProcess())
+        {
+            AudioProcessor::setTypeOfNextNewPlugin (AudioProcessor::wrapperType_AudioUnit);
+            juceFilter.reset (createInfoQueryPluginFilter());
+            AudioProcessor::setTypeOfNextNewPlugin (AudioProcessor::wrapperType_Undefined);
+
+            isLightInfoInstance = (juceFilter != nullptr);
+            JUCE_AU_LOG (isLightInfoInstance ? "LIGHT info-query instance created (host info process)"
+                                             : "LIGHT info-query instance NOT available, building the real one")
+        }
+
+        if (juceFilter == nullptr)
+       #endif
+        {
+            JUCE_AU_LOG ("BEGIN create plugin filter (whole APEX constructor)")
+            juceFilter.reset (createPluginFilterOfType (AudioProcessor::wrapperType_AudioUnit));
+            JUCE_AU_LOG ("END   create plugin filter")
+        }
 
         // audio units do not have a notion of enabled or un-enabled buses
         juceFilter->enableAllBuses();
     }
 
     std::unique_ptr<AudioProcessor> juceFilter;
+
+    // True while juceFilter is the light info-query processor (see HISE_AU_LIGHT_INFO_INSTANCE).
+    std::atomic<bool> isLightInfoInstance { false };
 };
 
 //==============================================================================
@@ -179,10 +489,17 @@ public:
 
         if (syncAudioUnitWithProcessor() != noErr)
             jassertfalse;
+
+        JUCE_AU_LOG ("JuceAU constructed, " + String (activePlugins.size()) + " instance(s) in this process")
     }
 
     ~JuceAU() override
     {
+       #if ENABLE_STARTUP_LOG
+        auCallLog.summary();
+       #endif
+        JUCE_AU_LOG ("JuceAU destroyed")
+
         if (bypassParam != nullptr)
             bypassParam->removeListener (this);
 
@@ -198,8 +515,141 @@ public:
     }
 
     //==============================================================================
+   #if HISE_AU_LIGHT_INFO_INSTANCE
+    /** The read-only calls Logic's throwaway process makes (dispatch log, 2026-12-03). All of them are
+        answered from the buses (same in the light processor) or are unsupported either way. Anything
+        else (any SetProperty, Initialize, parameters, state, presets, ...) needs the real processor. */
+    static bool isLightInfoCall (SInt16 selector, AudioUnitPropertyID propID)
+    {
+        const bool isInfo = selector == kAudioUnitGetPropertyInfoSelect;
+        const bool isGet  = selector == kAudioUnitGetPropertySelect;
+
+        if (! (isInfo || isGet))
+            return false;
+
+        switch (propID)
+        {
+            case kAudioUnitProperty_StreamFormat:                // 8, element formats set from the buses
+            case kAudioUnitProperty_ElementCount:                // 11, bus count
+            case kAudioUnitProperty_SupportedNumChannels:        // 13
+            case kAudioUnitProperty_AudioChannelLayout:          // 19, buses ignore layout
+            case kAudioUnitProperty_ElementName:                 // 30, bus names (same HISE function)
+            case kAudioUnitProperty_SupportedChannelLayoutTags:  // 32
+            case 39:                                             // IconLocation (not supplied)
+            case 60:                                             // RenderContextObserver (unsupported)
+            case 64:                                             // AudioUnitMIDIProtocol (unsupported)
+            case kAudioUnitMigrateProperty_FromPlugin:           // 4000 (unsupported)
+                return true;
+            case kAudioUnitProperty_CocoaUI:                     // size only, the class is static
+                return isInfo;
+            default:
+                return false;
+        }
+    }
+
+    void HostCallWillDispatch (SInt16 selector, AudioUnitPropertyID propID) override
+    {
+       #if ENABLE_STARTUP_LOG
+        // Every host call at the dispatch level, including the properties AUBase answers itself
+        // (these never reach the GetProperty / GetPropertyInfo overrides).
+        auCallLog.call ("dispatch " + dispatchSelectorName (selector) + (propID != 0 || selector == kAudioUnitGetPropertySelect
+                                                                          || selector == kAudioUnitGetPropertyInfoSelect
+                                                                          || selector == kAudioUnitSetPropertySelect
+                                                                            ? " " + JuceAUCallLog::propName (propID) : String()),
+                        isLightInfoInstance.load() ? (isLightInfoCall (selector, propID) ? "(light, allowed)" : "(light, NOT allowed)")
+                                                   : "(real)");
+       #endif
+
+        if (! isLightInfoInstance.load() || isLightInfoCall (selector, propID))
+            return;
+
+        JUCE_AU_LOG ("LIGHT instance got a call that needs the real processor: selector " + String ((int) selector)
+                     + " " + JuceAUCallLog::propName (propID) + ", building it now")
+
+        if (MessageManager::getInstance()->isThisTheMessageThread())
+            replaceLightProcessorWithRealOne();
+        else
+            MessageManager::getInstance()->callFunctionOnMessageThread (replaceLightProcessorCallback, this);
+    }
+
+    static String dispatchSelectorName (SInt16 selector)
+    {
+        switch (selector)
+        {
+            case kAudioUnitInitializeSelect:         return "Initialize";
+            case kAudioUnitGetPropertyInfoSelect:    return "GetPropertyInfo";
+            case kAudioUnitGetPropertySelect:        return "GetProperty";
+            case kAudioUnitSetPropertySelect:        return "SetProperty";
+            case kAudioUnitGetParameterSelect:       return "GetParameter";
+            case kAudioUnitSetParameterSelect:       return "SetParameter";
+            case kAudioUnitScheduleParametersSelect: return "ScheduleParameters";
+            case kAudioUnitResetSelect:              return "Reset";
+            default:                                 return "selector " + String ((int) selector);
+        }
+    }
+
+    static void* replaceLightProcessorCallback (void* self)
+    {
+        static_cast<JuceAU*> (self)->replaceLightProcessorWithRealOne();
+        return nullptr;
+    }
+
+    /** Runs the constructor steps that depend on juceFilter again for the real processor. Message
+        thread only; the light processor has no parameters, so there is nothing to undo there. */
+    void replaceLightProcessorWithRealOne()
+    {
+        const ScopedLock sl (lightUpgradeLock);
+
+        if (! isLightInfoInstance.load())
+            return;
+
+        JUCE_AU_LOG ("BEGIN create plugin filter (whole APEX constructor, replacing the light one)")
+        std::unique_ptr<AudioProcessor> realFilter (createPluginFilterOfType (AudioProcessor::wrapperType_AudioUnit));
+        realFilter->enableAllBuses();
+        JUCE_AU_LOG ("END   create plugin filter")
+
+        jassert (AudioUnitHelpers::getBusCountForWrapper (*realFilter, true)  == AudioUnitHelpers::getBusCountForWrapper (*juceFilter, true));
+        jassert (AudioUnitHelpers::getBusCountForWrapper (*realFilter, false) == AudioUnitHelpers::getBusCountForWrapper (*juceFilter, false));
+
+        juceFilter->removeListener (this);
+        juceFilter->setPlayHead (nullptr);
+
+        const CAMutex::Locker auLock (GetMutex());
+
+        std::swap (juceFilter, realFilter);
+        realFilter.reset();   // the light one
+
+        // mapper holds a reference to the processor and is only allocated in Initialize(), which
+        // cannot have run yet (it is not a light call).
+        mapper.~ChannelRemapper();
+        new (&mapper) AudioUnitHelpers::ChannelRemapper (*juceFilter);
+
+       #ifndef JucePlugin_PreferredChannelConfigurations
+        channelInfo = AudioUnitHelpers::getAUChannelInfo (*juceFilter);
+       #endif
+
+        totalInChannels  = juceFilter->getTotalNumInputChannels();
+        totalOutChannels = juceFilter->getTotalNumOutputChannels();
+
+        juceFilter->setPlayHead (this);
+        juceFilter->addListener (this);
+
+        addParameters();
+
+        if (syncAudioUnitWithProcessor() != noErr)
+            jassertfalse;
+
+        isLightInfoInstance = false;
+        JUCE_AU_LOG ("LIGHT instance replaced by the real processor")
+    }
+
+    CriticalSection lightUpgradeLock;
+   #endif
+
+    //==============================================================================
     ComponentResult Initialize() override
     {
+        JUCE_AU_LOG_CALL ("Initialize")
         ComponentResult err;
 
         if ((err = syncProcessorWithAudioUnit()) != noErr)
@@ -218,6 +668,7 @@ public:
 
     void Cleanup() override
     {
+        JUCE_AU_LOG_CALL ("Cleanup")
         MusicDeviceBase::Cleanup();
 
         pulledSucceeded.free();
@@ -234,6 +685,7 @@ public:
 
     ComponentResult Reset (AudioUnitScope inScope, AudioUnitElement inElement) override
     {
+        JUCE_AU_LOG_CALL ("Reset", JuceAUCallLog::scopeName (inScope))
         if (! prepared)
             prepareToPlay();
 
@@ -306,6 +758,7 @@ public:
 
     OSStatus SetBusCount (AudioUnitScope scope, UInt32 count) override
     {
+        JUCE_AU_LOG_CALL ("SetBusCount", JuceAUCallLog::scopeName (scope) + " count " + String ((int) count))
         OSStatus err = noErr;
         bool isInput;
 
@@ -392,6 +845,14 @@ public:
 
     UInt32 SupportedNumChannels (const AUChannelInfo** outInfo) override
     {
+       #if ENABLE_STARTUP_LOG
+        {
+            String d;
+            for (const auto& ci : channelInfo)
+                d << "{" << (int) ci.inChannels << "," << (int) ci.outChannels << "} ";
+            auCallLog.call ("SupportedNumChannels", "-> " + String (channelInfo.size()) + ": " + d);
+        }
+       #endif
         if (outInfo != nullptr)
             *outInfo = channelInfo.getRawDataPointer();
 
@@ -399,11 +860,33 @@ public:
     }
 
     //==============================================================================
+   #if ENABLE_STARTUP_LOG
     ComponentResult GetPropertyInfo (AudioUnitPropertyID inID,
                                      AudioUnitScope inScope,
                                      AudioUnitElement inElement,
                                      UInt32& outDataSize,
                                      Boolean& outWritable) override
+    {
+        const auto r = getPropertyInfoImpl (inID, inScope, inElement, outDataSize, outWritable);
+        auCallLog.call ("GetPropertyInfo " + JuceAUCallLog::propName (inID),
+                        JuceAUCallLog::scopeName (inScope) + " el " + String ((int) inElement)
+                          + " -> " + (r == noErr ? "ok size " + String ((int) outDataSize) + (outWritable ? " writable" : " read-only")
+                                                 : "error " + String ((int) r)));
+        return r;
+    }
+
+    ComponentResult getPropertyInfoImpl (AudioUnitPropertyID inID,
+                                         AudioUnitScope inScope,
+                                         AudioUnitElement inElement,
+                                         UInt32& outDataSize,
+                                         Boolean& outWritable)
+   #else
+    ComponentResult GetPropertyInfo (AudioUnitPropertyID inID,
+                                     AudioUnitScope inScope,
+                                     AudioUnitElement inElement,
+                                     UInt32& outDataSize,
+                                     Boolean& outWritable) override
+   #endif
     {
         if (inScope == kAudioUnitScope_Global)
         {
@@ -473,6 +956,7 @@ public:
                                  AudioUnitElement inElement,
                                  void* outData) override
     {
+        JUCE_AU_LOG_PROP ("GetProperty", inID, inScope, inElement)
         if (inScope == kAudioUnitScope_Global)
         {
             switch (inID)
@@ -619,6 +1103,7 @@ public:
                                  const void* inData,
                                  UInt32 inDataSize) override
     {
+        JUCE_AU_LOG_PROP ("SetProperty", inID, inScope, inElement)
         if (inScope == kAudioUnitScope_Global)
         {
             switch (inID)
@@ -699,6 +1184,7 @@ public:
     //==============================================================================
     ComponentResult SaveState (CFPropertyListRef* outData) override
     {
+        JUCE_AU_LOG_CALL ("SaveState")
         ComponentResult err = MusicDeviceBase::SaveState (outData);
 
         if (err != noErr)
@@ -731,6 +1217,7 @@ public:
 
     ComponentResult RestoreState (CFPropertyListRef inData) override
     {
+        JUCE_AU_LOG_CALL ("RestoreState")
         {
             // Remove the data entry from the state to prevent the superclass loading the parameters
             CFUniquePtr<CFMutableDictionaryRef> copyWithoutData (CFDictionaryCreateMutableCopy (nullptr, 0, (CFDictionaryRef) inData));
@@ -825,23 +1312,43 @@ public:
     UInt32 GetChannelLayoutTags (AudioUnitScope scope, AudioUnitElement element, AudioChannelLayoutTag* outLayoutTags) override
     {
         const auto info = getElementInfo (scope, element);
+       #if ENABLE_STARTUP_LOG
+        const String logWhere = JuceAUCallLog::scopeName (scope) + " el " + String ((int) element);
+       #endif
 
         if (info.error != noErr)
+        {
+            JUCE_AU_LOG_CALL ("GetChannelLayoutTags", logWhere + " -> 0 (element error " + String ((int) info.error) + ")")
             return 0;
+        }
 
         if (busIgnoresLayout (info.isInput, info.busNr))
+        {
+            JUCE_AU_LOG_CALL ("GetChannelLayoutTags", logWhere + " -> 0 (bus ignores layout)")
             return 0;
+        }
 
         const Array<AudioChannelLayoutTag>& layouts = getSupportedBusLayouts (info.isInput, info.busNr);
 
         if (outLayoutTags != nullptr)
             std::copy (layouts.begin(), layouts.end(), outLayoutTags);
 
+       #if ENABLE_STARTUP_LOG
+        {
+            String d;
+            for (auto t : layouts)
+                d << String::toHexString ((int) t) << " ";
+            auCallLog.call ("GetChannelLayoutTags", logWhere + " -> " + String (layouts.size()) + ": " + d
+                                                    + (outLayoutTags == nullptr ? "(count only)" : ""));
+        }
+       #endif
+
         return (UInt32) layouts.size();
     }
 
     OSStatus SetAudioChannelLayout (AudioUnitScope scope, AudioUnitElement element, const AudioChannelLayout* inLayout) override
     {
+        JUCE_AU_LOG_CALL ("SetAudioChannelLayout", JuceAUCallLog::scopeName (scope))
         const auto info = getElementInfo (scope, element);
 
         if (info.error != noErr)
@@ -899,6 +1406,7 @@ public:
                                       AudioUnitParameterID inParameterID,
                                       AudioUnitParameterInfo& outParameterInfo) override
     {
+        JUCE_AU_LOG_CALL ("GetParameterInfo")
         if (inScope == kAudioUnitScope_Global && juceFilter != nullptr)
         {
             if (auto* param = getParameterForAUParameterID (inParameterID))
@@ -970,6 +1478,7 @@ public:
                                               AudioUnitParameterID inParameterID,
                                               CFArrayRef *outStrings) override
     {
+        JUCE_AU_LOG_CALL ("GetParameterValueStrings")
         if (outStrings == nullptr)
             return noErr;
 
@@ -1002,6 +1511,7 @@ public:
                                   AudioUnitElement inElement,
                                   Float32& outValue) override
     {
+        JUCE_AU_LOG_CALL ("GetParameter")
         if (inScope == kAudioUnitScope_Global && juceFilter != nullptr)
         {
             if (auto* param = getParameterForAUParameterID (inID))
@@ -1022,6 +1532,7 @@ public:
                                   Float32 inValue,
                                   UInt32 inBufferOffsetInFrames) override
     {
+        JUCE_AU_LOG_CALL ("SetParameter")
         if (inScope == kAudioUnitScope_Global && juceFilter != nullptr)
         {
             if (auto* param = getParameterForAUParameterID (inID))
@@ -1048,7 +1559,7 @@ public:
     //==============================================================================
     ComponentResult Version() override                   { return JucePlugin_VersionCode; }
     bool SupportsTail() override                         { return true; }
-    Float64 GetTailTime() override                       { return juceFilter->getTailLengthSeconds(); }
+    Float64 GetTailTime() override                       { JUCE_AU_LOG_CALL ("GetTailTime") return juceFilter->getTailLengthSeconds(); }
 
     double getSampleRate()
     {
@@ -1060,6 +1571,7 @@ public:
 
     Float64 GetLatency() override
     {
+        JUCE_AU_LOG_CALL ("GetLatency")
         const double rate = getSampleRate();
         jassert (rate > 0);
         return rate > 0 ? juceFilter->getLatencySamples() / rate : 0;
@@ -1069,11 +1581,13 @@ public:
    #if BUILD_AU_CARBON_UI
     int GetNumCustomUIComponents() override
     {
+        JUCE_AU_LOG_CALL ("GetNumCustomUIComponents")
         return getHostType().isDigitalPerformer() ? 0 : 1;
     }
 
     void GetUIComponentDescs (ComponentDescription* inDescArray) override
     {
+        JUCE_AU_LOG_CALL ("GetUIComponentDescs")
         inDescArray[0].componentType = kAudioUnitCarbonViewComponentType;
         inDescArray[0].componentSubType = JucePlugin_AUSubType;
         inDescArray[0].componentManufacturer = JucePlugin_AUManufacturerCode;
@@ -1248,6 +1762,7 @@ public:
     // AU requires us to override this for the sole reason that we need to find a default layout tag if the number of channels have changed
     OSStatus ChangeStreamFormat (AudioUnitScope scope, AudioUnitElement element, const CAStreamBasicDescription& old, const CAStreamBasicDescription& format) override
     {
+        JUCE_AU_LOG_CALL ("ChangeStreamFormat", JuceAUCallLog::scopeName (scope) + " " + String (format.mSampleRate) + " Hz " + String ((int) format.NumberChannels()) + " ch")
         const auto info = getElementInfo (scope, element);
 
         if (info.error != noErr)
@@ -1293,6 +1808,7 @@ public:
                             const AudioTimeStamp& inTimeStamp,
                             const UInt32 nFrames) override
     {
+        JUCE_AU_LOG_CALL ("Render", String ((int) nFrames) + " frames")
         lastTimeStamp = inTimeStamp;
 
         // prepare buffers
@@ -1387,6 +1903,7 @@ public:
     //==============================================================================
     OSStatus HandleMidiEvent (UInt8 nStatus, UInt8 inChannel, UInt8 inData1, UInt8 inData2, UInt32 inStartFrame) override
     {
+        JUCE_AU_LOG_CALL ("HandleMidiEvent")
        #if JucePlugin_WantsMidiInput || JucePlugin_IsMidiEffect
         const juce::uint8 data[] = { (juce::uint8) (nStatus | inChannel),
                                      (juce::uint8) inData1,
@@ -1417,6 +1934,7 @@ public:
     //==============================================================================
     ComponentResult GetPresets (CFArrayRef* outData) const override
     {
+        JUCE_AU_LOG_CALL ("GetPresets")
         if (outData != nullptr)
         {
             const int numPrograms = juceFilter->getNumPrograms();
@@ -1447,6 +1965,7 @@ public:
 
     OSStatus NewFactoryPresetSet (const AUPreset& inNewFactoryPreset) override
     {
+        JUCE_AU_LOG_CALL ("NewFactoryPresetSet", String ((int) inNewFactoryPreset.presetNumber))
         const int numPrograms = juceFilter->getNumPrograms();
         const SInt32 chosenPresetNumber = (int) inNewFactoryPreset.presetNumber;
 
@@ -2359,6 +2878,10 @@ private:
     {
         static_cast<JuceAU*> (inRefCon)->auPropertyListener (propId, scope, element);
     }
+
+   #if ENABLE_STARTUP_LOG
+    JuceAUCallLog auCallLog;
+   #endif
 
     JUCE_DECLARE_NON_COPYABLE (JuceAU)
 };

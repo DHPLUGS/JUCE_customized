@@ -167,6 +167,11 @@ public:
 	// methods.  (To discourage hacks and keep vtable size down, these are non-virtual)
 
 	/*! @method DispatchGetPropertyInfo */
+	// JUCE/HISE fork (APEX, 2026-12-03): called by AUPlugInDispatch at the start of the host calls that
+	// can need the real plug-in (Initialize, property and parameter calls, Reset), before the AU mutex is
+	// taken. JuceAU uses it to swap its light info-query processor for the real one on first need.
+	virtual void		HostCallWillDispatch(SInt16 inSelector, AudioUnitPropertyID inPropertyID) {}
+
 			OSStatus			DispatchGetPropertyInfo(AudioUnitPropertyID				inID,
 														AudioUnitScope					inScope,
 														AudioUnitElement				inElement,

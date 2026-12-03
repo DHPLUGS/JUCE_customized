@@ -59,6 +59,7 @@ static OSStatus AUMethodInitialize(void *self)
 {
 	OSStatus result = noErr;
 	try {
+		AUI->HostCallWillDispatch(kAudioUnitInitializeSelect, 0); // JUCE/HISE fork: see AUBase::HostCallWillDispatch
 		AUI_LOCK
 		result = AUI->DoInitialize();
 	}
@@ -81,6 +82,7 @@ static OSStatus AUMethodGetPropertyInfo(void *self, AudioUnitPropertyID prop, Au
 {
 	OSStatus result = noErr;
 	try {
+		AUI->HostCallWillDispatch(kAudioUnitGetPropertyInfoSelect, prop); // JUCE/HISE fork: see AUBase::HostCallWillDispatch
 		UInt32 dataSize = 0;        // 13517289 GetPropetyInfo was returning an uninitialized value when there is an error. This is a problem for auval.
 		Boolean writable = false;
 
@@ -99,6 +101,7 @@ static OSStatus AUMethodGetProperty(void *self, AudioUnitPropertyID inID, AudioU
 {
 	OSStatus result = noErr;
 	try {
+		AUI->HostCallWillDispatch(kAudioUnitGetPropertySelect, inID); // JUCE/HISE fork: see AUBase::HostCallWillDispatch
 		UInt32 actualPropertySize, clientBufferSize;
 		Boolean writable;
 		char *tempBuffer;
@@ -162,6 +165,7 @@ static OSStatus AUMethodSetProperty(void *self, AudioUnitPropertyID inID, AudioU
 {
 	OSStatus result = noErr;
 	try {
+		AUI->HostCallWillDispatch(kAudioUnitSetPropertySelect, inID); // JUCE/HISE fork: see AUBase::HostCallWillDispatch
 		AUI_LOCK
 		if (inData && inDataSize)
 			result = AUI->DispatchSetProperty(inID, inScope, inElement, inData, inDataSize);
@@ -247,6 +251,7 @@ static OSStatus AUMethodGetParameter(void *self, AudioUnitParameterID param, Aud
 {
 	OSStatus result = noErr;
 	try {
+		AUI->HostCallWillDispatch(kAudioUnitGetParameterSelect, 0); // JUCE/HISE fork: see AUBase::HostCallWillDispatch
 		AUI_LOCK
 		result = (value == NULL ? kAudio_ParamError : AUI->GetParameter(param, scope, elem, *value));
 	}
@@ -258,6 +263,7 @@ static OSStatus AUMethodSetParameter(void *self, AudioUnitParameterID param, Aud
 {
 	OSStatus result = noErr;
 	try {
+		AUI->HostCallWillDispatch(kAudioUnitSetParameterSelect, 0); // JUCE/HISE fork: see AUBase::HostCallWillDispatch
 		// this is a (potentially) realtime method; no lock
 		result = AUI->SetParameter(param, scope, elem, value, bufferOffset);
 	}
@@ -269,6 +275,7 @@ static OSStatus AUMethodScheduleParameters(void *self, const AudioUnitParameterE
 {
 	OSStatus result = noErr;
 	try {
+		AUI->HostCallWillDispatch(kAudioUnitScheduleParametersSelect, 0); // JUCE/HISE fork: see AUBase::HostCallWillDispatch
 		// this is a (potentially) realtime method; no lock
 		result = AUI->ScheduleParameter(events, numEvents);
 	}
@@ -336,6 +343,7 @@ static OSStatus AUMethodReset(void *self, AudioUnitScope scope, AudioUnitElement
 {
 	OSStatus result = noErr;
 	try {
+		AUI->HostCallWillDispatch(kAudioUnitResetSelect, 0); // JUCE/HISE fork: see AUBase::HostCallWillDispatch
 		AUI_LOCK
 		result = AUI->Reset(scope, elem);
 	}
