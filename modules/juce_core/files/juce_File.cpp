@@ -572,12 +572,24 @@ int File::findChildFiles (Array<File>& results, int whatToLookFor, bool searchRe
 {
     int total = 0;
 
-    for (const auto& di : RangedDirectoryIterator (*this, searchRecursively, wildcard, whatToLookFor))
+    // DirectoryIterator::next() with no out-params: only the path is kept, so skip the
+    // per-entry write-access, hidden-flag, size and date lookups RangedDirectoryIterator
+    // makes (on macOS an access() + NSURL hidden query per entry). Same files, same order.
+    // Hidden flags are still read when ignoreHiddenFiles is set. (APEX load time, 2026-12-04)
+    JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE ("-Wdeprecated-declarations")
+    JUCE_BEGIN_IGNORE_WARNINGS_MSVC (4996)
+
+    DirectoryIterator di (*this, searchRecursively, wildcard, whatToLookFor);
+
+    while (di.next())
     {
         results.add (di.getFile());
         ++total;
     }
-    
+
+    JUCE_END_IGNORE_WARNINGS_GCC_LIKE
+    JUCE_END_IGNORE_WARNINGS_MSVC
+
 #if JUCE_MAC
     results.sort();
 #endif
