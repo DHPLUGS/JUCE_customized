@@ -373,6 +373,16 @@ public:
             updateViewportSize (true);
             lastScreenBounds = screenBounds;
         }
+       #if JUCE_MAC
+        else
+        {
+            // APEX: the window's backing scale can drop to 1x while the display sleeps
+            // and come back as 2x on wake without the bounds changing. The viewport
+            // then stays at the 1x size and the UI is drawn into the bottom-left
+            // quarter. updateViewportSize only acts when the scale or area changed.
+            updateViewportSize (true);
+        }
+       #endif
     }
 
     void paintComponent()
