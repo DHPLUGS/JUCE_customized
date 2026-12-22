@@ -73,6 +73,14 @@ struct AudioProcessorEditorHostContext
         parameter with the given index.
     */
     virtual std::unique_ptr<HostProvidedContextMenu> getContextMenuForParameterIndex (const AudioProcessorParameter *) const = 0;
+
+    /** APEX: asks the host for a new editor size (in the editor's own coordinates) without
+        resizing the editor first. The editor gets its new bounds when the host answers, so
+        the host window and the editor change size together.
+
+        Returns false if this is not available: the editor then has to resize itself.
+    */
+    virtual bool requestEditorSize (int /*width*/, int /*height*/)      { return false; }
 };
 
 } // namespace juce

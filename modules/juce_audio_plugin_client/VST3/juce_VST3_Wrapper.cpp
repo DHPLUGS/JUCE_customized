@@ -1594,6 +1594,14 @@ private:
             return std::make_unique<EditorContextMenu> (editor, menu);
         }
 
+        // APEX: set by the wrapper component of the editor, see requestHostSize() there
+        bool requestEditorSize (int width, int height) override
+        {
+            return requestSize != nullptr && requestSize (width, height);
+        }
+
+        std::function<bool (int, int)> requestSize;
+
     private:
         JuceAudioProcessor& processor;
         AudioProcessorEditor& editor;
@@ -1950,6 +1958,8 @@ private:
                                                                              owner.owner->getComponentHandler(),
                                                                              &owner);
 
+                    editorHostContext->requestSize = [this] (int w, int h) { return requestHostSize (w, h); };
+
                     pluginEditor->setHostContext (editorHostContext.get());
                    #if ! JUCE_MAC
                     pluginEditor->setScaleFactor (owner.editorScaleFactor);
@@ -2058,6 +2068,30 @@ private:
                             setBounds (editorBounds.withPosition (0, 0));
                     }
                 }
+            }
+
+            /*  APEX: host-led resize. The editor is left as it is and the host is asked for the
+                new size; the host answers with onSize(), which resizes this component and with
+                it the editor. Without this the editor is redrawn at its new size before the
+                host window has followed, which shows as a cut off or smeared edge in hosts that
+                resize their window late (FL Studio).
+
+                Not used for the hosts that never answer with onSize(), see resizeHostWindow().
+            */
+            bool requestHostSize (int editorWidth, int editorHeight)
+            {
+                if (pluginEditor == nullptr || owner.plugFrame == nullptr)
+                    return false;
+
+                auto host = getHostType();
+
+                if (host.isWavelab() || host.isAbletonLive() || host.isBitwigStudio() || host.isReaper())
+                    return false;
+
+                auto target = getLocalArea (pluginEditor.get(), Rectangle<int> (0, 0, editorWidth, editorHeight));
+                auto newSize = convertToHostBounds ({ 0, 0, target.getWidth(), target.getHeight() });
+
+                return owner.plugFrame->resizeView (&owner, &newSize) == kResultTrue;
             }
 
             void setEditorScaleFactor (float scale)
